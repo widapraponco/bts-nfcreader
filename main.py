@@ -8,6 +8,8 @@ from time import strftime
 import asyncio
 import os
 
+os.environ["PYSCARD_DISABLE_SCARDSVR"] = "1" 
+
 VALID_TOKENS = {"klepontech123123!"}
 task_running = False
 running = True  # Flag to control the loop
