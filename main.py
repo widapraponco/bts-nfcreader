@@ -10,29 +10,38 @@ from time import strftime
 VALID_TOKENS = {"klepontech123123!"}
 task_running = False
 running = True  # Flag to control the loop
+lastCardUID = ''
 clf = None  # Global ContactlessFrontend handle instead of py122u reader
 
 # ---------------------------------------------------------------------------
-# REFACTOR: WinUSB / nfcpy Hardware Lifecycle Management
+# HARDWARE INITIALIZATION AT RUNTIME (PREVENTS DUAL-CLAIM CRASHES)
+# ---------------------------------------------------------------------------
+try:
+    print("Initializing ACR122U hardware layer via WinUSB...")
+    clf = nfc.ContactlessFrontend('usb')
+    print(f"Success! Driver claimed device context: {clf}")
+except Exception as usb_err:
+    print(f"Warning: Could not instantly initialize USB link at startup ({usb_err}). Will retry in loop.")
+    clf = None
+
+# ---------------------------------------------------------------------------
+# WinUSB / nfcpy Hardware Lifecycle Management
 # ---------------------------------------------------------------------------
 def is_nfc_reader_connected():
     global clf
     try:
-        if clf is None:
-            # Open direct raw communication using the local WinUSB device backend
-            clf = nfc.ContactlessFrontend('usb')
-        else:
-            # Active probe: ensure internal USB file descriptor handles are still valid
-            if not clf.device:
-                raise Exception("Device detached")
-        return True
-    except Exception:
+        # Simply check if the shared instance remains populated and actively bound to a USB endpoint descriptor
+        if clf is not None and getattr(clf, 'device', None) is not None:
+            return True
+        return False
+    except Exception as err:
+        print(f"Health check structural failure: {err}")
         if clf:
             try:
                 clf.close()
             except Exception:
                 pass
-        clf = None  # Force full re-creation next iteration if unplugged
+        clf = None  # Force full clean re-creation next iteration if unplugged
         return False
 
 
@@ -60,17 +69,10 @@ lastCardUID = ''
 
 
 def write(clf_obj, position, number, data):
-    """
-    Placeholder for target memory block manipulation if required by endpoints.
-    Note: Memory writing in nfcpy requires interacting with native tag object targets.
-    """
     pass
 
 
 def read(clf_obj, position, number):
-    """
-    Placeholder for structural data byte array returns.
-    """
     return []
 
 
@@ -110,6 +112,7 @@ def listenSmartCard():
         try:
             # Reinitialize WinUSB handler if closed or disconnected
             if clf is None:
+                print("Attempting to re-acquire WinUSB device...")
                 clf = nfc.ContactlessFrontend('usb')
             
             # Using clf.connect is highly recommended for the ACR122U.
@@ -117,9 +120,9 @@ def listenSmartCard():
             clf.connect(
                 rdwr={
                     'on-connect': on_connect,
-                    'targets': ['106A', '106B'] # Scans standard Mifare and ISO14443 cards
+                    'targets': ['106A', '106B']  # Scans standard Mifare and ISO14443 cards
                 },
-                terminate=lambda: not running, # Safely aborts if app closes
+                terminate=lambda: not running,  # Safely aborts if app closes
                 iterations=1,
                 interval=0.1
             )
@@ -132,7 +135,7 @@ def listenSmartCard():
         except Exception as e:
             # Suppress standard timeout logs so your terminal remains clean
             if "timeout" not in str(e).lower():
-                print(f"NFC Error Loop context: {str(e)}")
+                print(f"NFC Runtime error: {str(e)}")
                 lastCardUID = ''
                 if clf:
                     try:
@@ -144,8 +147,10 @@ def listenSmartCard():
         # Crucial eventlet frame step to allow socket.io traffic and Flet UI renders
         eventlet.sleep(0.3)
 
+
 def main(page: ft.Page):
     global stateIndex
+    global status_nfc_text, status_ecspos_text, status_app_text, state_text, message_text
 
     # Flet text components initialized gracefully to prevent crash during tail cut
     state_text = ft.Text("State: initial", color="white")
@@ -242,6 +247,7 @@ def main(page: ft.Page):
             else:
                 status_nfc_text.value = "NFC ❌"
                 status_nfc_text.color = "red"
+                task_running = False
         except Exception:
             status_nfc_text.value = "NFC ❌"
             status_nfc_text.color = "red"
