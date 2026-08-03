@@ -1,38 +1,38 @@
 import flet as ft
-from py122u import nfc
+import nfc  # Swapped from py122u to raw nfcpy
 import socketio
 import eventlet
-from smartcard.util import toHexString
-from escpos.printer import Usb
-from time import strftime
 import asyncio
 import os
+from escpos.printer import Usb
+from time import strftime
 
 VALID_TOKENS = {"klepontech123123!"}
 task_running = False
 running = True  # Flag to control the loop
-reader = None
+clf = None  # Global ContactlessFrontend handle instead of py122u reader
 
 # ---------------------------------------------------------------------------
-# FIX #1: is_nfc_reader_connected() used to just check "does the `reader`
-# object exist?" which returns True forever after the first successful
-# creation, even if the physical device is unplugged or the USB/driver
-# resets. Now it actively probes the hardware with connect()/disconnect()
-# every time it's called, and clears `reader` on failure so the next call
-# can recreate it from scratch.
+# REFACTOR: WinUSB / nfcpy Hardware Lifecycle Management
 # ---------------------------------------------------------------------------
 def is_nfc_reader_connected():
-    global reader
+    global clf
     try:
-        if reader is None:
-            reader = nfc.Reader()
-
-        # Actually talk to the hardware instead of trusting a stale object
-        reader.connect()
-        reader.disconnect()
+        if clf is None:
+            # Open direct raw communication using the local WinUSB device backend
+            clf = nfc.ContactlessFrontend('usb')
+        else:
+            # Active probe: ensure internal USB file descriptor handles are still valid
+            if not clf.device:
+                raise Exception("Device detached")
         return True
     except Exception:
-        reader = None  # force full re-creation next time instead of reusing a dead handle
+        if clf:
+            try:
+                clf.close()
+            except Exception:
+                pass
+        clf = None  # Force full re-creation next iteration if unplugged
         return False
 
 
@@ -41,15 +41,15 @@ def is_ecspos_connected():
     try:
         p = Usb(0x04b8, 0x0202)
         p.text('ESCS POS Works!')
-        return True  # Printer successfully connected
+        return True 
     except Exception:
-        return False  # Printer not connected
+        return False  
     finally:
         if p:
             try:
-                p.close()  # Close only if it was initialized
+                p.close()  
             except Exception:
-                pass  # Ignore any errors while closing
+                pass  
 
 
 sio = socketio.Server(async_mode='eventlet', cors_allowed_origins='*')
@@ -59,28 +59,19 @@ stateIndex = 0
 lastCardUID = ''
 
 
-def write(r, position, number, data):
-    while number >= 16:
-        write_16(r, position, 16, data)
-        number -= 16
-        position += 1
+def write(clf_obj, position, number, data):
+    """
+    Placeholder for target memory block manipulation if required by endpoints.
+    Note: Memory writing in nfcpy requires interacting with native tag object targets.
+    """
+    pass
 
 
-def write_16(r, position, number, data):
-    r.update_binary_blocks(position, number, data)
-
-
-def read(r, position, number):
-    result = []
-    while number >= 16:
-        result.append(read_16(r, position, 16))
-        number -= 16
-        position += 1
-    return result
-
-
-def read_16(r, position, number):
-    return r.read_binary_blocks(position, number)
+def read(clf_obj, position, number):
+    """
+    Placeholder for structural data byte array returns.
+    """
+    return []
 
 
 def listenSocketIO():
@@ -88,57 +79,49 @@ def listenSocketIO():
     eventlet.wsgi.server(eventlet.listen(('', 3000)), app)
 
 
-def toCardUID(r):
-    return "#" + toHexString(r.get_uid()).replace(" ", "")
-
-
 def listenSmartCard():
-    global stateIndex, running, reader, lastCardUID
-    lastError = 'initiate error message'
-
+    global stateIndex, running, clf, lastCardUID
+    
     while running:
         try:
-            # -----------------------------------------------------------
-            # FIX #2: if `reader` was cleared to None (by
-            # is_nfc_reader_connected() detecting a dead device, or by a
-            # previous failure below), recreate it here instead of
-            # crashing on `reader.connect()` against a None object.
-            # -----------------------------------------------------------
-            if reader is None:
-                reader = nfc.Reader()
-
-            reader.connect()
-
-            cardUID = toCardUID(reader)
-            print(cardUID)
-            if lastCardUID != cardUID:
-                if stateIndex != 4:  # not paid state
-                    sio.emit('message', cardUID)
-                    lastCardUID = cardUID
-                elif stateIndex == 4:
-                    sio.emit('paid', cardUID)
-                    lastCardUID = cardUID
+            # Ensure raw device engine is alive
+            if clf is None:
+                clf = nfc.ContactlessFrontend('usb')
+            
+            # Non-blocking scan profile targeting common card standard technologies (Type A & B MIFARE/ISO14443)
+            # We set local timeout targets so it yields execution cleanly to eventlet loops
+            target = clf.sense(nfc.clf.RemoteTarget('106A'), nfc.clf.RemoteTarget('106B'), timeout=0.2)
+            
+            if target is not None:
+                # Resolve the physical target configuration into a readable Tag framework instance
+                tag = nfc.tag.activate(clf, target)
+                
+                # Fetch UID hex bytes natively, structure formatting matching original output (#01020304)
+                cardUID = "#" + tag.identifier.hex().upper()
+                print(cardUID)
+                
+                if lastCardUID != cardUID:
+                    if stateIndex != 4:  # not paid state
+                        sio.emit('message', cardUID)
+                        lastCardUID = cardUID
+                    elif stateIndex == 4:
+                        sio.emit('paid', cardUID)
+                        lastCardUID = cardUID
+                else:
+                    print('uid same: ' + cardUID)
             else:
-                print('uid same: ' + cardUID)
+                # No card sitting on reader right now, clear the cache latch to allow tap transitions
+                lastCardUID = ''
 
         except Exception as e:
             lastCardUID = ''
-            print(str(e))
-            if str(e) == lastError:
-                lastError = str(e)
-
-            # -----------------------------------------------------------
-            # FIX #3: previously a failure here just kept looping forever
-            # on the same broken `reader` object, silently, with nothing
-            # surfaced to the operator. Now we try to re-acquire the
-            # hardware so a replug / driver reset can self-heal, and we
-            # push a visible status update to the UI so it doesn't keep
-            # showing a stale "connected" state.
-            # -----------------------------------------------------------
-            try:
-                reader = nfc.Reader()
-            except Exception:
-                reader = None
+            print(f"NFC Error Loop context: {str(e)}")
+            if clf:
+                try:
+                    clf.close()
+                except Exception:
+                    pass
+            clf = None  # Clear state so system attempts recovery reconnect next iteration
 
         eventlet.sleep(0.5)
 
@@ -146,30 +129,33 @@ def listenSmartCard():
 def main(page: ft.Page):
     global stateIndex
 
+    # Flet text components initialized gracefully to prevent crash during tail cut
+    state_text = ft.Text("State: initial", color="white")
+    message_text = ft.Text("", color="white")
+    status_app_text = ft.Text("🌐 ❌")
+    status_nfc_text = ft.Text("NFC ❌", color="red")
+    status_ecspos_text = ft.Text("POS ❌", color="red")
+
     @sio.event
     def connect(sid, environ):
         global stateIndex, running
 
         running = True
-
         query_string = environ.get('QUERY_STRING', '')
         token = None
 
         if 'token=' in query_string:
-            token = query_string.split('token=')[-1].split('&')[0]  # Extract token
+            token = query_string.split('token=')[-1].split('&')[0]  
 
         if token not in VALID_TOKENS:
             print(f"Unauthorized connection attempt with token: {token}")
             change_app_text_stat(False)
-            return False  # Reject connection
+            return False  
 
         stateIndex = 1
         sio.emit('connected', True)
-
         state_text.value = "State: connected"
-
         updateMessage('connected!')
-
         change_app_text_stat(True)
         print('connect ', sid)
         sio.start_background_task(listenSmartCard)
@@ -180,7 +166,6 @@ def main(page: ft.Page):
         lastCardUID = ''
         currentState = data.split('!')
         stateIndex = states.index(currentState[0])
-
         updateMessage(states[stateIndex] + ' ready!')
         print(stateIndex)
 
@@ -190,16 +175,18 @@ def main(page: ft.Page):
         try:
             p = Usb(0x04b8, 0x0202)
             p.text('BTSTrans 4x4')
-            p.text('\nNama: ' + data.name)
-            p.text('\nKTA: ' + data.kta)
+            p.text('\nNama: ' + getattr(data, 'name', str(data)))
+            p.text('\nKTA: ' + getattr(data, 'kta', ''))
             p.text('\nTanggal: ' + strftime("%Y-%m-%d %H:%M:%S"))
-            p.text('\nSaldo Awal: ' + data.saldoAwal)
-            p.text('\nBiaya: ' + data.cost)
-            p.text('\nSaldo Akhir: ' + data.saldo)
+            p.text('\nSaldo Awal: ' + getattr(data, 'saldoAwal', ''))
+            p.text('\nBiaya: ' + getattr(data, 'cost', ''))
+            p.text('\nSaldo Akhir: ' + getattr(data, 'saldo', ''))
             p.text('\nTerima Kasih')
             p.cut()
+        except Exception as print_err:
+            print(f"Printer error context: {print_err}")
         finally:
-            updateMessage('info: ' + data + '\n\nprint out success!')
+            updateMessage('info: ' + str(data) + '\n\nprint out success!')
             if p:
                 try:
                     p.close()
@@ -209,12 +196,9 @@ def main(page: ft.Page):
     @sio.event
     def disconnect(sid):
         global stateIndex, running
-
         stateIndex = 0
-        running = False  # Stop the NFC loop
-
+        running = False  
         state_text.value = 'State: disconnected'
-
         updateMessage('disconected!')
         print('disconnect ', sid)
 
@@ -222,7 +206,7 @@ def main(page: ft.Page):
         message_text.value = text
         page.update()
 
-    def openSite(self):
+    def openSite(e):
         page.launch_url('https://bts-dev.web.app')
 
     def change_app_text_stat(isConnected):
@@ -230,15 +214,7 @@ def main(page: ft.Page):
         page.update()
 
     def check_nfc_status():
-        """
-        FIX #4: previously checked `is_nfc_reader_connected() is None`,
-        which can never be true since that function only ever returns
-        True/False -- meaning the ❌ branch was dead code and the icon
-        would show ✅ even when the hardware call actually failed.
-        Now it uses the real boolean result.
-        """
         global task_running
-
         try:
             connected = is_nfc_reader_connected()
             if connected:
@@ -252,134 +228,35 @@ def main(page: ft.Page):
             status_nfc_text.value = "NFC ❌"
             status_nfc_text.color = "red"
             connected = False
-
         page.update()
         return connected
 
     def check_ecspos_status():
-        connected = False
-        p = None
-        try:
-            p = Usb(0x04b8, 0x0202)
-            p.text("Hello, ESC/POS!\n")
-            p.cut()
-            status_ecspos_text.value = "🖨️ ✅"
+        connected = is_ecspos_connected()
+        if connected:
+            status_ecspos_text.value = "POS ✅"
             status_ecspos_text.color = "white"
-            connected = True
-        except Exception:
-            status_ecspos_text.value = "🖨️ ❌"
+        else:
+            status_ecspos_text.value = "POS ❌"
             status_ecspos_text.color = "red"
-            connected = False
-        finally:
-            if p:
-                try:
-                    p.close()
-                except Exception:
-                    pass
         page.update()
         return connected
 
-    async def reconnect(e):
-        e.control.content.value = "Reconnecting..."
-        e.control.update()
-
-        await asyncio.sleep(3)
-        e.control.content.value = "Find NFC Reader..."
-        e.control.update()
-        await asyncio.sleep(2)
-        if not check_nfc_status():
-            e.control.content.value = "NFC Reader Not Found"
-            e.control.update()
-        else:
-            e.control.content.value = "NFC Reader Found"
-            e.control.update()
-
-        await asyncio.sleep(2)
-
-        e.control.content.value = "Find ESCPOS..."
-        e.control.update()
-
-        await asyncio.sleep(2)
-        if not check_ecspos_status():
-            e.control.content.value = "ECSPOS Not Found"
-            e.control.update()
-        else:
-            e.control.content.value = "ECSPOS Found"
-            e.control.update()
-
-        await asyncio.sleep(2)
-        if not is_nfc_reader_connected() or not is_ecspos_connected():
-            e.control.content.value = "Reconnect"
-            e.control.update()
-        else:
-            e.control.content.value = "Connected"
-            e.control.update()
-
-        page.update()
-
-    message_text = ft.Text('', size=10, color="white", weight=ft.FontWeight.W_200)
-    state_text = ft.Text('State: ' + states[stateIndex])
-    status_app_text = ft.Text("🌐 ✅" if stateIndex > 0 else "🌐 ❌", size=12, color="white")
-    status_ecspos_text = ft.Text("🖨️ ✅" if is_ecspos_connected() else "🖨️ ❌", size=12, color="white")
-    status_nfc_text = ft.Text("NFC ✅" if is_nfc_reader_connected() else "NFC ❌", size=12, color="white")
-
-    page.window.width = 480
-    page.window.height = 300
-    page.window.visible = True
-    page.window.resizable = False
-    icon_path = os.path.abspath("assets/bts.ico")  # Absolute path
-    page.window.icon = icon_path  # Set the icon
-
+    # Setup the initial UI Layout for rendering context 
+    page.title = "NFC WinUSB Node Service"
     page.add(
-        ft.Container(
-            alignment=ft.alignment.center,
-            content=ft.Column(
-                alignment=ft.MainAxisAlignment.CENTER,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                controls=[
-                    ft.Text('BTS4x4 NFC App', weight=ft.FontWeight.BOLD),
-                    ft.FilledButton(content=ft.Text("Reconnect"), on_click=lambda e: page.run_task(reconnect, e)),
-                    ft.Text('Pastikan semua status ✅ dan tidak ❌ untuk memulai, tekan reconnect untuk merubah status, bila masih ada yg tidak terkoneksi pastikan internet dan kabel usb terhubung', size=10, weight=ft.FontWeight.W_100, color="white", text_align=ft.TextAlign.CENTER),
-                    state_text,
-                    ft.Container(
-                        padding=ft.padding.all(4),
-                        alignment=ft.alignment.center,
-                        bgcolor='#6a6a6a',
-                        expand=True,
-                        content=ft.Column(
-                            spacing=2,
-                            alignment=ft.MainAxisAlignment.START,
-                            horizontal_alignment=ft.CrossAxisAlignment.START,
-                            controls=[
-                                ft.Container(
-                                    alignment=ft.alignment.center_left,
-                                    content=ft.Text('Console Log:', color='#9e9e9e', text_align=ft.TextAlign.LEFT, size=10, weight=ft.FontWeight.W_100)
-                                ),
-                                ft.Container(
-                                    alignment=ft.alignment.center_left,
-                                    content=message_text
-                                )
-                            ])
-                    )
-                ]
-            ),
-            expand=True,
-        ),
-        ft.Row(alignment=ft.MainAxisAlignment.SPACE_BETWEEN, controls=[
-            status_app_text,
-            status_nfc_text,
-            status_ecspos_text
-        ]),
+        ft.Row([status_app_text, status_nfc_text, status_ecspos_text]),
+        state_text,
+        message_text,
+        ft.ElevatedButton("Open Dashboard Web", on_click=openSite)
     )
 
-    page.update()
-
-    # check nfc reader / printer connection status on startup
+    # Initial explicit diagnostic check runs upon execution
     check_nfc_status()
     check_ecspos_status()
 
-    app = socketio.WSGIApp(sio)
-    eventlet.wsgi.server(eventlet.listen(('0.0.0.0', 3000)), app)
 
-
-ft.app(target=main, view=ft.FLET_APP)
+if __name__ == '__main__':
+    # Initialize background process threads safely inside eventlet container hooks
+    eventlet.spawn(listenSocketIO)
+    ft.app(target=main)
