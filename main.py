@@ -82,49 +82,67 @@ def listenSocketIO():
 def listenSmartCard():
     global stateIndex, running, clf, lastCardUID
     
+    # Inner helper function executed exactly when a card is touched to the reader
+    def on_connect(tag):
+        global stateIndex, lastCardUID
+        try:
+            # Safely fetch the UID string format (#01020304)
+            cardUID = "#" + tag.identifier.hex().upper()
+            print(f"Card scanned: {cardUID}")
+            
+            if lastCardUID != cardUID:
+                if stateIndex != 4:  # not paid state
+                    sio.emit('message', cardUID)
+                    lastCardUID = cardUID
+                elif stateIndex == 4:
+                    sio.emit('paid', cardUID)
+                    lastCardUID = cardUID
+            else:
+                print('uid same: ' + cardUID)
+                
+        except Exception as tag_err:
+            print(f"Error parsing card data: {tag_err}")
+            
+        # Return True to exit the single connection loop and let eventlet sleep
+        return True
+
     while running:
         try:
-            # Ensure raw device engine is alive
+            # Reinitialize WinUSB handler if closed or disconnected
             if clf is None:
                 clf = nfc.ContactlessFrontend('usb')
             
-            # Non-blocking scan profile targeting common card standard technologies (Type A & B MIFARE/ISO14443)
-            # We set local timeout targets so it yields execution cleanly to eventlet loops
-            target = clf.sense(nfc.clf.RemoteTarget('106A'), nfc.clf.RemoteTarget('106B'), timeout=0.2)
+            # Using clf.connect is highly recommended for the ACR122U.
+            # We set a 1-iteration attempt timeout so it doesn't freeze the Flet thread.
+            clf.connect(
+                rdwr={
+                    'on-connect': on_connect,
+                    'targets': ['106A', '106B'] # Scans standard Mifare and ISO14443 cards
+                },
+                terminate=lambda: not running, # Safely aborts if app closes
+                iterations=1,
+                interval=0.1
+            )
             
-            if target is not None:
-                # Resolve the physical target configuration into a readable Tag framework instance
-                tag = nfc.tag.activate(clf, target)
-                
-                # Fetch UID hex bytes natively, structure formatting matching original output (#01020304)
-                cardUID = "#" + tag.identifier.hex().upper()
-                print(cardUID)
-                
-                if lastCardUID != cardUID:
-                    if stateIndex != 4:  # not paid state
-                        sio.emit('message', cardUID)
-                        lastCardUID = cardUID
-                    elif stateIndex == 4:
-                        sio.emit('paid', cardUID)
-                        lastCardUID = cardUID
-                else:
-                    print('uid same: ' + cardUID)
-            else:
-                # No card sitting on reader right now, clear the cache latch to allow tap transitions
+            # If no card was held over the reader during this cycle, clear the latch
+            # This allows a card to be lifted and immediately tapped again
+            if not clf.remote_connected:
                 lastCardUID = ''
 
         except Exception as e:
-            lastCardUID = ''
-            print(f"NFC Error Loop context: {str(e)}")
-            if clf:
-                try:
-                    clf.close()
-                except Exception:
-                    pass
-            clf = None  # Clear state so system attempts recovery reconnect next iteration
-
-        eventlet.sleep(0.5)
-
+            # Suppress standard timeout logs so your terminal remains clean
+            if "timeout" not in str(e).lower():
+                print(f"NFC Error Loop context: {str(e)}")
+                lastCardUID = ''
+                if clf:
+                    try:
+                        clf.close()
+                    except Exception:
+                        pass
+                clf = None  # Reset backend channel to trigger self-healing reconnect
+            
+        # Crucial eventlet frame step to allow socket.io traffic and Flet UI renders
+        eventlet.sleep(0.3)
 
 def main(page: ft.Page):
     global stateIndex
